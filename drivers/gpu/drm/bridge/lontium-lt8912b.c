@@ -604,8 +604,6 @@ static void lt8912_bridge_detach(struct drm_bridge *bridge)
 	struct lt8912 *lt = bridge_to_lt8912(bridge);
 
 	lt8912_hard_power_off(lt);
-
-	drm_bridge_hpd_disable(lt->hdmi_port);
 }
 
 static enum drm_mode_status
@@ -920,15 +918,28 @@ static int lt8912_probe(struct i2c_client *client,
 	lt->bridge.funcs = &lt8912_bridge_funcs;
 	lt->bridge.of_node = dev->of_node;
 	lt->bridge.ops = DRM_BRIDGE_OP_EDID |  DRM_BRIDGE_OP_DETECT;
-	if (lt->hdmi_port->ops & DRM_BRIDGE_OP_HPD) {
+	if (lt->hdmi_port->ops & DRM_BRIDGE_OP_HPD)
 		lt->bridge.ops |= DRM_BRIDGE_OP_HPD;
-		drm_bridge_hpd_enable(lt->hdmi_port, lt8912_bridge_hpd_cb, lt);
+
+	/*
+	 * drm_bridge_add() initializes lt->bridge.hpd_mutex, which
+	 * lt8912_bridge_hpd_cb() takes, so only enable HPD afterwards.
+	 */
+	drm_bridge_add(&lt->bridge);
+	drm_bridge_hpd_enable(lt->hdmi_port, lt8912_bridge_hpd_cb, lt);
+
+	ret = lt8912_audio_init(dev, lt);
+	if (ret) {
+		dev_err(lt->dev, "%s: lt8912_audio_init failed\n", __func__);
+		goto err_audio;
 	}
 
-	drm_bridge_add(&lt->bridge);
+	return 0;
 
-	return lt8912_audio_init(dev, lt);
-
+err_audio:
+	drm_bridge_hpd_disable(lt->hdmi_port);
+	drm_bridge_remove(&lt->bridge);
+	lt8912_free_i2c(lt);
 err_i2c:
 	lt8912_put_dt(lt);
 err_dt_parse:
@@ -940,6 +951,7 @@ static int lt8912_remove(struct i2c_client *client)
 	struct lt8912 *lt = i2c_get_clientdata(client);
 
 	lt8912_audio_exit(lt);
+	drm_bridge_hpd_disable(lt->hdmi_port);
 	drm_bridge_remove(&lt->bridge);
 	lt8912_free_i2c(lt);
 	lt8912_put_dt(lt);
