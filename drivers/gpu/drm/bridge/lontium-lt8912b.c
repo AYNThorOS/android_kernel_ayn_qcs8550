@@ -787,8 +787,8 @@ static u8 lt8912_convert_sample_rate(int sample_rate)
 	case 48000: return 0x20;
 	case 88200: return 0x80;
 	case 96000: return 0xa0;
-	case 176000: return 0xc0;
-	case 196000: return 0xe0;
+	case 176400: return 0xc0;
+	case 192000: return 0xe0;
 	default: return 0;
 	}
 }
@@ -809,9 +809,9 @@ static int lt8912_hdmi_hw_params(struct device *dev, void *data,
 		return -EINVAL;
 
 	if (hparms->sample_rate != 32000 && hparms->sample_rate != 44100 &&
-	    hparms->sample_rate != 44100 && hparms->sample_rate != 48000 &&
-	    hparms->sample_rate != 88200 && hparms->sample_rate != 96000 &&
-	    hparms->sample_rate != 176000 && hparms->sample_rate != 196000)
+	    hparms->sample_rate != 48000 && hparms->sample_rate != 88200 &&
+	    hparms->sample_rate != 96000 && hparms->sample_rate != 176400 &&
+	    hparms->sample_rate != 192000)
 		return -EINVAL;
 
 	if (hparms->sample_width != 16 && hparms->sample_width != 32)
