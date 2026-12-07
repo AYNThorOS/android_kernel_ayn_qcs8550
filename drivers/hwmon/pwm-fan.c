@@ -8,6 +8,7 @@
  */
 
 #include <linux/hwmon.h>
+#include <linux/hwmon-sysfs.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -47,6 +48,11 @@ struct pwm_fan_ctx {
 
 	struct hwmon_chip_info info;
 	struct hwmon_channel_info fan_channel;
+
+	struct sensor_device_attribute *auto_point_attrs;
+	struct attribute **auto_point_attr_list;
+	struct attribute_group auto_point_group;
+	const struct attribute_group *extra_groups[2];
 };
 
 static const u32 pwm_fan_channel_config_pwm[] = {
@@ -92,15 +98,17 @@ static void sample_timer(struct timer_list *t)
 	mod_timer(&ctx->rpm_timer, jiffies + HZ);
 }
 
-static int  __set_pwm(struct pwm_fan_ctx *ctx, unsigned long pwm)
+/* Called with ctx->lock held. */
+static int __set_pwm_locked(struct pwm_fan_ctx *ctx, unsigned long pwm)
 {
 	unsigned long period;
-	int ret = 0;
+	int ret;
 	struct pwm_state *state = &ctx->pwm_state;
 
-	mutex_lock(&ctx->lock);
+	lockdep_assert_held(&ctx->lock);
+
 	if (ctx->pwm_value == pwm)
-		goto exit_set_pwm_err;
+		return 0;
 
 	period = state->period;
 	state->duty_cycle = DIV_ROUND_UP(pwm * (period - 1), MAX_PWM);
@@ -109,8 +117,18 @@ static int  __set_pwm(struct pwm_fan_ctx *ctx, unsigned long pwm)
 	ret = pwm_apply_state(ctx->pwm, state);
 	if (!ret)
 		ctx->pwm_value = pwm;
-exit_set_pwm_err:
+
+	return ret;
+}
+
+static int __set_pwm(struct pwm_fan_ctx *ctx, unsigned long pwm)
+{
+	int ret;
+
+	mutex_lock(&ctx->lock);
+	ret = __set_pwm_locked(ctx, pwm);
 	mutex_unlock(&ctx->lock);
+
 	return ret;
 }
 
@@ -134,12 +152,13 @@ static int pwm_fan_write(struct device *dev, enum hwmon_sensor_types type,
 	if (val < 0 || val > MAX_PWM)
 		return -EINVAL;
 
-	ret = __set_pwm(ctx, val);
-	if (ret)
-		return ret;
+	mutex_lock(&ctx->lock);
+	ret = __set_pwm_locked(ctx, val);
+	if (!ret)
+		pwm_fan_update_state(ctx, val);
+	mutex_unlock(&ctx->lock);
 
-	pwm_fan_update_state(ctx, val);
-	return 0;
+	return ret;
 }
 
 static int pwm_fan_read(struct device *dev, enum hwmon_sensor_types type,
@@ -219,16 +238,19 @@ pwm_fan_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
 	if (!ctx || (state > ctx->pwm_fan_max_state))
 		return -EINVAL;
 
-	if (state == ctx->pwm_fan_state)
+	mutex_lock(&ctx->lock);
+	if (state == ctx->pwm_fan_state) {
+		mutex_unlock(&ctx->lock);
 		return 0;
-
-	ret = __set_pwm(ctx, ctx->pwm_fan_cooling_levels[state]);
-	if (ret) {
-		dev_err(&cdev->device, "Cannot set pwm!\n");
-		return ret;
 	}
 
-	ctx->pwm_fan_state = state;
+	ret = __set_pwm_locked(ctx, ctx->pwm_fan_cooling_levels[state]);
+	if (!ret)
+		ctx->pwm_fan_state = state;
+	mutex_unlock(&ctx->lock);
+
+	if (ret)
+		dev_err(&cdev->device, "Cannot set pwm!\n");
 
 	return ret;
 }
@@ -238,6 +260,89 @@ static const struct thermal_cooling_device_ops pwm_fan_cooling_ops = {
 	.get_cur_state = pwm_fan_get_cur_state,
 	.set_cur_state = pwm_fan_set_cur_state,
 };
+
+/*
+ * pwm1_auto_point<N>_pwm is the duty cycle used for cooling state N - 1. The
+ * trip temperatures that select a cooling state belong to the thermal zones
+ * the fan is bound to, so there is no matching _temp attribute here.
+ */
+static ssize_t auto_point_pwm_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	int level = to_sensor_dev_attr(attr)->index;
+	unsigned int val;
+
+	mutex_lock(&ctx->lock);
+	val = ctx->pwm_fan_cooling_levels[level];
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t auto_point_pwm_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	int level = to_sensor_dev_attr(attr)->index;
+	unsigned long val;
+	int ret = 0;
+
+	ret = kstrtoul(buf, 10, &val);
+	if (ret)
+		return ret;
+	if (val > MAX_PWM)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	ctx->pwm_fan_cooling_levels[level] = val;
+	if (ctx->pwm_fan_state == level)
+		ret = __set_pwm_locked(ctx, val);
+	mutex_unlock(&ctx->lock);
+
+	return ret ? ret : count;
+}
+
+static int pwm_fan_init_auto_points(struct device *dev,
+				    struct pwm_fan_ctx *ctx)
+{
+	unsigned int num = ctx->pwm_fan_max_state + 1;
+	unsigned int i;
+
+	if (!ctx->pwm_fan_cooling_levels)
+		return 0;
+
+	ctx->auto_point_attrs = devm_kcalloc(dev, num,
+					     sizeof(*ctx->auto_point_attrs),
+					     GFP_KERNEL);
+	ctx->auto_point_attr_list = devm_kcalloc(dev, num + 1,
+						 sizeof(*ctx->auto_point_attr_list),
+						 GFP_KERNEL);
+	if (!ctx->auto_point_attrs || !ctx->auto_point_attr_list)
+		return -ENOMEM;
+
+	for (i = 0; i < num; i++) {
+		struct sensor_device_attribute *a = &ctx->auto_point_attrs[i];
+
+		sysfs_attr_init(&a->dev_attr.attr);
+		a->dev_attr.attr.name = devm_kasprintf(dev, GFP_KERNEL,
+						       "pwm1_auto_point%u_pwm",
+						       i + 1);
+		if (!a->dev_attr.attr.name)
+			return -ENOMEM;
+		a->dev_attr.attr.mode = 0644;
+		a->dev_attr.show = auto_point_pwm_show;
+		a->dev_attr.store = auto_point_pwm_store;
+		a->index = i;
+		ctx->auto_point_attr_list[i] = &a->dev_attr.attr;
+	}
+
+	ctx->auto_point_group.attrs = ctx->auto_point_attr_list;
+	ctx->extra_groups[0] = &ctx->auto_point_group;
+
+	return 0;
+}
 
 static int pwm_fan_of_get_cooling_data(struct device *dev,
 				       struct pwm_fan_ctx *ctx)
@@ -433,16 +538,21 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	ctx->info.ops = &pwm_fan_hwmon_ops;
 	ctx->info.info = channels;
 
+	ret = pwm_fan_of_get_cooling_data(dev, ctx);
+	if (ret)
+		return ret;
+
+	ret = pwm_fan_init_auto_points(dev, ctx);
+	if (ret)
+		return ret;
+
 	hwmon = devm_hwmon_device_register_with_info(dev, "pwmfan",
-						     ctx, &ctx->info, NULL);
+						     ctx, &ctx->info,
+						     ctx->extra_groups);
 	if (IS_ERR(hwmon)) {
 		dev_err(dev, "Failed to register hwmon device\n");
 		return PTR_ERR(hwmon);
 	}
-
-	ret = pwm_fan_of_get_cooling_data(dev, ctx);
-	if (ret)
-		return ret;
 
 	ctx->pwm_fan_state = ctx->pwm_fan_max_state;
 	if (IS_ENABLED(CONFIG_THERMAL)) {
