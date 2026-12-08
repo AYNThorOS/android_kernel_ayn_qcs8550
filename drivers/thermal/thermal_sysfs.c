@@ -115,6 +115,7 @@ trip_point_temp_store(struct device *dev, struct device_attribute *attr,
 		      const char *buf, size_t count)
 {
 	struct thermal_zone_device *tz = to_thermal_zone(dev);
+	struct thermal_instance *instance;
 	int trip, ret;
 	int temperature, hyst = 0;
 	enum thermal_trip_type type;
@@ -143,6 +144,18 @@ trip_point_temp_store(struct device *dev, struct device_attribute *attr,
 		return ret;
 
 	thermal_notify_tz_trip_change(tz->id, trip, type, temperature, hyst);
+
+	/*
+	 * The governor state of this trip's instances was reached against
+	 * the old temperature. Evaluate them afresh: a governor that only
+	 * moves on a temperature trend would otherwise keep them as they
+	 * were while the zone temperature stays put.
+	 */
+	mutex_lock(&tz->lock);
+	list_for_each_entry(instance, &tz->thermal_instances, tz_node)
+		if (instance->trip == trip)
+			instance->initialized = false;
+	mutex_unlock(&tz->lock);
 
 	thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 
