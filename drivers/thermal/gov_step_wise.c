@@ -77,16 +77,12 @@ static unsigned long get_target_state(struct thermal_instance *instance,
 			next_target = instance->upper;
 		break;
 	case THERMAL_TREND_DROPPING:
-		if (cur_state <= instance->lower) {
-			if (!throttle)
-				next_target = THERMAL_NO_TARGET;
-		} else {
-			if (!throttle) {
-				next_target = cur_state - 1;
-				if (next_target > instance->upper)
-					next_target = instance->upper;
-			}
-		}
+		/*
+		 * If 'throttle' is false, no mitigation is necessary, so
+		 * clear this instance state by returning THERMAL_NO_TARGET.
+		 */
+		if (!throttle)
+			next_target = THERMAL_NO_TARGET;
 		break;
 	case THERMAL_TREND_DROP_FULL:
 		if (cur_state == instance->lower) {
@@ -115,7 +111,7 @@ static void update_passive_instance(struct thermal_zone_device *tz,
 
 static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 {
-	int trip_temp;
+	int trip_temp, trip_hyst = 0;
 	enum thermal_trip_type trip_type;
 	enum thermal_trend trend;
 	struct thermal_instance *instance;
@@ -124,6 +120,8 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 
 	tz->ops->get_trip_temp(tz, trip, &trip_temp);
 	tz->ops->get_trip_type(tz, trip, &trip_type);
+	if (tz->ops->get_trip_hyst)
+		tz->ops->get_trip_hyst(tz, trip, &trip_hyst);
 
 	trend = get_tz_trend(tz, trip);
 
@@ -142,7 +140,15 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
 			continue;
 
 		old_target = instance->target;
-		instance->target = get_target_state(instance, trend, throttle);
+		/*
+		 * Once the trip has been reached, mitigation continues
+		 * until the temperature falls below the trip minus its
+		 * hysteresis, as with the trip thresholds of later kernels.
+		 */
+		instance->target = get_target_state(instance, trend, throttle ||
+				(instance->initialized &&
+				 instance->target != THERMAL_NO_TARGET &&
+				 tz->temperature > trip_temp - trip_hyst));
 		dev_dbg(&instance->cdev->device, "old_target=%d, target=%d\n",
 					old_target, (int)instance->target);
 
