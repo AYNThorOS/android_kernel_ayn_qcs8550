@@ -18,7 +18,7 @@
 #include <linux/android_kabi.h>
 #include <uapi/linux/thermal.h>
 
-#define THERMAL_MAX_TRIPS	12
+#define THERMAL_MAX_TRIPS	16
 
 /* invalid cooling state */
 #define THERMAL_CSTATE_INVALID -1UL
