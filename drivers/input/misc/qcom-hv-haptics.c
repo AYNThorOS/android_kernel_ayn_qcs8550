@@ -2188,6 +2188,8 @@ static int haptics_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 	return 0;
 }
 
+static int haptics_stop_fifo_play(struct haptics_chip *chip);
+
 static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
 {
 	struct haptics_play_info *play = &chip->play;
@@ -2199,6 +2201,19 @@ static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
 		dev_err(chip->dev, "calibration in progress, ignore playing constant effect\n");
 		rc = -EBUSY;
 		goto unlock;
+	}
+
+	/*
+	 * A FIFO stream still running would otherwise stay busy for good: the
+	 * FIFO-empty handler gives up once play->effect is NULL, and erase only
+	 * stops the FIFO while pattern_src is FIFO.
+	 */
+	if (play->pattern_src == FIFO && atomic_read(&play->fifo_status.is_busy)) {
+		if (atomic_read(&play->fifo_status.written_done) == 0)
+			atomic_set(&play->fifo_status.cancelled, 1);
+		rc = haptics_stop_fifo_play(chip);
+		if (rc < 0)
+			goto unlock;
 	}
 
 	/* No effect data when playing constant waveform */
